@@ -2,6 +2,7 @@
 import logging
 import asyncio
 import json
+import time
 from typing import Any, Dict, List, Optional, Callable
 import aiohttp
 
@@ -16,6 +17,25 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Pusher protocol close/error codes.
+# 4000-4099: fatal, do not reconnect. 4100-4199: reconnect after a backoff.
+# 4200-4299: reconnect immediately.
+PUSHER_ERROR_FATAL = range(4000, 4100)
+PUSHER_ERROR_IMMEDIATE = range(4200, 4300)
+
+DEFAULT_ACTIVITY_TIMEOUT = 120
+# Pusher can advertise a very long activity_timeout. Cap it so a half-open
+# socket is still detected within a couple of minutes.
+MAX_ACTIVITY_TIMEOUT = 120
+MIN_ACTIVITY_TIMEOUT = 30
+# How long to wait for any inbound frame after our ping before declaring the
+# connection dead.
+PONG_TIMEOUT = 30
+IDLE_CHECK_INTERVAL = 10
+SOCKET_READY_TIMEOUT = 20
+RECONNECT_DELAY_MIN = 2
+RECONNECT_DELAY_MAX = 300
 
 
 class MoenApiError(Exception):
@@ -43,6 +63,20 @@ class MoenApi:
         self._ws_task: Optional[asyncio.Task] = None
         self._update_callbacks: Dict[str, Callable] = {}
         self._running = False
+
+        # Desired state, as opposed to _running which is the actual state.
+        self._should_run = False
+        # channel_id -> callback, kept so channels can be re-subscribed after a
+        # reconnect. _update_callbacks is keyed by full channel name and is
+        # rebuilt from this on every reconnect.
+        self._channel_callbacks: Dict[str, Callable] = {}
+        self._connect_lock = asyncio.Lock()
+        self._socket_ready = asyncio.Event()
+        self._reconnect_task: Optional[asyncio.Task] = None
+        self._keepalive_task: Optional[asyncio.Task] = None
+        self._activity_timeout = DEFAULT_ACTIVITY_TIMEOUT
+        self._last_activity = time.monotonic()
+        self._fatal_error = False
 
     async def authenticate(self) -> str:
         """Authenticate with the Moen API and return the token."""
@@ -89,7 +123,7 @@ class MoenApi:
         except aiohttp.ClientError as err:
             raise MoenApiError(f"Failed to get Pusher credentials: {err}") from err
 
-    async def get_devices(self) -> List[Dict[str, Any]]:
+    async def get_devices(self, _retry: bool = True) -> List[Dict[str, Any]]:
         """Get list of all devices."""
         if not self._token:
             await self.authenticate()
@@ -104,6 +138,16 @@ class MoenApi:
                 _LOGGER.debug("Found %d devices", len(devices))
                 return devices
 
+        except aiohttp.ClientResponseError as err:
+            # The account token expires server-side; re-auth once rather than
+            # failing the coordinator refresh. _retry bounds this to one extra
+            # attempt so a persistently rejecting API cannot recurse forever.
+            if err.status == 401 and _retry:
+                _LOGGER.warning("Token rejected during get_devices, re-authenticating")
+                self._token = None
+                await self.authenticate()
+                return await self.get_devices(_retry=False)
+            raise MoenApiError(f"Failed to get devices: {err}") from err
         except aiohttp.ClientError as err:
             raise MoenApiError(f"Failed to get devices: {err}") from err
 
@@ -152,48 +196,227 @@ class MoenApi:
             return ""
 
     async def connect_pusher(self) -> bool:
-        """Connect to Pusher WebSocket."""
-        if not self._pusher_key or not self._pusher_cluster:
-            _LOGGER.error("Pusher credentials not available")
-            return False
-
-        if self._running:
-            _LOGGER.debug("Pusher already connected")
+        """Connect to Pusher WebSocket and keep the connection alive."""
+        self._should_run = True
+        self._fatal_error = False
+        if await self._ensure_connected():
             return True
+        self._schedule_reconnect()
+        return False
 
-        ws_url = f"wss://ws-{self._pusher_cluster}.pusher.com/app/{self._pusher_key}?protocol=7&client=python-client&version=1.0"
+    @property
+    def connected(self) -> bool:
+        """Return True when the Pusher WebSocket is usable."""
+        return bool(self._should_run and self._running and self._socket_id and self._ws and not self._ws.closed)
 
-        try:
-            self._ws = await self._session.ws_connect(ws_url)
+    async def _ensure_connected(self) -> bool:
+        """Connect (or reconnect) to Pusher and restore subscriptions."""
+        async with self._connect_lock:
+            if self.connected:
+                return True
+
+            if not self._should_run or self._fatal_error:
+                _LOGGER.debug("Pusher reconnect is disabled")
+                return False
+
+            await self._teardown_ws()
+
+            # Credentials are tied to the account session and can go stale, so
+            # refresh them on every (re)connect rather than only at setup.
+            try:
+                await self.get_pusher_credentials()
+            except MoenApiError as err:
+                cause = err.__cause__
+                if isinstance(cause, aiohttp.ClientResponseError) and cause.status == 401:
+                    self._token = None  # The next attempt authenticates again.
+                _LOGGER.error("Cannot refresh Pusher credentials: %s", err)
+                return False
+
+            if not self._should_run:
+                return False
+            if not self._pusher_key or not self._pusher_cluster:
+                _LOGGER.error("Pusher credentials not available")
+                return False
+
+            ws_url = (
+                f"wss://ws-{self._pusher_cluster}.pusher.com/app/{self._pusher_key}"
+                "?protocol=7&client=python-client&version=1.0"
+            )
+
+            self._socket_ready.clear()
+
+            try:
+                self._ws = await self._session.ws_connect(ws_url)
+            except Exception as err:
+                _LOGGER.error("Failed to connect to Pusher: %s", err)
+                return False
+
+            if not self._should_run:
+                await self._teardown_ws()
+                return False
+
             self._running = True
+            self._ws_task = asyncio.create_task(self._handle_messages(self._ws))
+
+            try:
+                await asyncio.wait_for(
+                    self._socket_ready.wait(), timeout=SOCKET_READY_TIMEOUT
+                )
+            except asyncio.TimeoutError:
+                _LOGGER.error("Timed out waiting for Pusher connection_established")
+                await self._teardown_ws()
+                return False
+
+            if not self.connected:
+                await self._teardown_ws()
+                return False
+
             _LOGGER.info("Connected to Pusher WebSocket")
 
-            # Start message handler task
-            self._ws_task = asyncio.create_task(self._handle_messages())
-            return True
+            self._last_activity = time.monotonic()
+            self._keepalive_task = asyncio.create_task(self._keepalive())
 
-        except Exception as err:
-            _LOGGER.error("Failed to connect to Pusher: %s", err)
-            return False
+            # Re-subscribe every known channel; a new socket_id invalidates the
+            # previous subscriptions and their auth signatures.
+            self._subscribed_channels.clear()
+            self._update_callbacks.clear()
+            for channel_id, callback in list(self._channel_callbacks.items()):
+                if not await self._do_subscribe(channel_id, callback):
+                    await self._teardown_ws()
+                    return False
 
-    async def _handle_messages(self):
-        """Handle incoming WebSocket messages."""
+            return self.connected
+
+    async def _teardown_ws(self) -> None:
+        """Tear down the current WebSocket and its helper tasks."""
+        self._running = False
+        self._socket_ready.clear()
+
+        for task_attr in ("_keepalive_task", "_ws_task"):
+            task = getattr(self, task_attr)
+            if task and task is not asyncio.current_task():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            setattr(self, task_attr, None)
+
+        if self._ws and not self._ws.closed:
+            try:
+                await self._ws.close()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Error closing Pusher WebSocket: %s", err)
+
+        self._ws = None
+        self._socket_id = None
+        self._subscribed_channels.clear()
+
+    def _schedule_reconnect(self, immediate: bool = False) -> None:
+        """Start the background reconnect loop if it is not already running."""
+        if not self._should_run or self._fatal_error:
+            return
+        if self._reconnect_task and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop(immediate))
+
+    async def _reconnect_loop(self, immediate: bool = False) -> None:
+        """Reconnect to Pusher with exponential backoff until it succeeds."""
+        delay = 0 if immediate else RECONNECT_DELAY_MIN
         try:
-            async for msg in self._ws:
+            while self._should_run and not self._fatal_error:
+                if delay:
+                    _LOGGER.debug("Reconnecting to Pusher in %s seconds", delay)
+                    await asyncio.sleep(delay)
+
+                if await self._ensure_connected():
+                    _LOGGER.info("Pusher connection re-established")
+                    return
+
+                delay = min(max(delay * 2, RECONNECT_DELAY_MIN), RECONNECT_DELAY_MAX)
+        except asyncio.CancelledError:
+            _LOGGER.debug("Pusher reconnect loop cancelled")
+            raise
+
+    async def _keepalive(self) -> None:
+        """Ping only when the connection has gone idle, per the Pusher spec.
+
+        The device normally chats every ~60s, so this rarely needs to fire.
+        Its real value is detecting a half-open socket: if nothing at all
+        arrives within PONG_TIMEOUT of our ping, the connection is treated as
+        dead and torn down so the reconnect path takes over.
+        """
+        try:
+            while True:
+                await asyncio.sleep(IDLE_CHECK_INTERVAL)
+                if not self.connected:
+                    return
+
+                idle = time.monotonic() - self._last_activity
+                if idle < self._activity_timeout:
+                    continue
+
+                ping_sent_at = time.monotonic()
+                try:
+                    await self._ws.send_json({"event": "pusher:ping", "data": {}})
+                    _LOGGER.debug("Connection idle %.0fs, sent pusher:ping", idle)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("Pusher keepalive ping failed: %s", err)
+                    if self._ws and not self._ws.closed:
+                        await self._ws.close()
+                    return
+
+                await asyncio.sleep(PONG_TIMEOUT)
+
+                if self._last_activity < ping_sent_at:
+                    _LOGGER.warning(
+                        "No Pusher traffic within %ss of ping; connection is dead, "
+                        "forcing reconnect",
+                        PONG_TIMEOUT,
+                    )
+                    if self._ws and not self._ws.closed:
+                        await self._ws.close()
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def _handle_messages(self, ws: aiohttp.ClientWebSocketResponse):
+        """Handle incoming WebSocket messages."""
+        cancelled = False
+        try:
+            async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     await self._process_message(msg.data)
+                elif msg.type in (
+                    aiohttp.WSMsgType.CLOSE,
+                    aiohttp.WSMsgType.CLOSING,
+                    aiohttp.WSMsgType.CLOSED,
+                ):
+                    _LOGGER.warning("Pusher WebSocket closed by server")
+                    break
                 elif msg.type == aiohttp.WSMsgType.ERROR:
-                    _LOGGER.error("WebSocket error: %s", self._ws.exception())
+                    _LOGGER.error("WebSocket error: %s", ws.exception())
                     break
         except asyncio.CancelledError:
-            _LOGGER.debug("WebSocket handler cancelled")
+            cancelled = True
+            raise
         except Exception as err:
             _LOGGER.error("Error handling WebSocket messages: %s", err)
         finally:
-            self._running = False
+            if self._ws is ws:
+                self._running = False
+                self._socket_ready.set()  # Wake a pending handshake on socket loss.
+                code = ws.close_code
+                if code in PUSHER_ERROR_FATAL:
+                    self._fatal_error = True
+                    _LOGGER.error("Pusher closed with fatal code %s", code)
+                if not cancelled:
+                    self._schedule_reconnect(immediate=code in PUSHER_ERROR_IMMEDIATE)
 
     async def _process_message(self, message: str):
         """Process a Pusher message."""
+        # Any inbound frame is proof the connection is alive.
+        self._last_activity = time.monotonic()
         try:
             data = json.loads(message)
             event = data.get("event")
@@ -201,15 +424,66 @@ class MoenApi:
             if event == "pusher:connection_established":
                 connection_data = json.loads(data.get("data", "{}"))
                 self._socket_id = connection_data.get("socket_id")
-                _LOGGER.info("Pusher connection established, socket_id: %s", self._socket_id)
+                if not self._socket_id:
+                    return
+                # Clamp: Pusher may advertise a timeout far longer than is
+                # useful for detecting a dead socket.
+                advertised = int(
+                    connection_data.get("activity_timeout", DEFAULT_ACTIVITY_TIMEOUT)
+                )
+                self._activity_timeout = max(
+                    MIN_ACTIVITY_TIMEOUT, min(advertised, MAX_ACTIVITY_TIMEOUT)
+                )
+                self._socket_ready.set()
+                _LOGGER.info(
+                    "Pusher connection established, socket_id: %s "
+                    "(activity_timeout advertised=%ss, using=%ss)",
+                    self._socket_id,
+                    advertised,
+                    self._activity_timeout,
+                )
+
+            elif event == "pusher:ping":
+                # The server drops clients that do not answer its ping.
+                try:
+                    await self._ws.send_json({"event": "pusher:pong", "data": {}})
+                    _LOGGER.debug("Replied to pusher:ping with pusher:pong")
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("Failed to send pusher:pong: %s", err)
+
+            elif event == "pusher:pong":
+                _LOGGER.debug("Received pusher:pong")
 
             elif event == "pusher:error":
+                error_data = data.get("data")
+                if isinstance(error_data, str):
+                    try:
+                        error_data = json.loads(error_data)
+                    except json.JSONDecodeError:
+                        error_data = {}
+                code = (error_data or {}).get("code")
                 _LOGGER.error("Pusher error: %s", data.get("data"))
+
+                if not isinstance(code, int) or code not in range(4000, 4300):
+                    return
+                if code in PUSHER_ERROR_FATAL:
+                    self._fatal_error = True
+                else:
+                    self._schedule_reconnect(immediate=code in PUSHER_ERROR_IMMEDIATE)
+                if self._ws and not self._ws.closed:
+                    await self._ws.close()
 
             elif event == "pusher_internal:subscription_succeeded":
                 channel = data.get("channel")
                 _LOGGER.info("Successfully subscribed to channel: %s", channel)
                 self._subscribed_channels[channel] = True
+
+            elif event == "pusher_internal:subscription_error":
+                _LOGGER.error(
+                    "Pusher subscription error on channel %s: %s",
+                    data.get("channel"),
+                    data.get("data"),
+                )
 
             else:
                 # Handle custom events (device updates)
@@ -233,11 +507,17 @@ class MoenApi:
             _LOGGER.error("Error processing Pusher message: %s", err)
 
     async def subscribe_to_channel(self, channel_id: str, callback: Callable):
-        """Subscribe to a device channel."""
-        if not self._running:
-            _LOGGER.error("Pusher not connected, cannot subscribe")
+        """Subscribe to a device channel and remember it for reconnects."""
+        self._channel_callbacks[channel_id] = callback
+
+        if not self.connected:
+            self._schedule_reconnect()
             return False
 
+        return await self._do_subscribe(channel_id, callback)
+
+    async def _do_subscribe(self, channel_id: str, callback: Callable) -> bool:
+        """Send the subscribe frame for a channel on the current socket."""
         channel_name = f"{PUSHER_CHANNEL_PREFIX}{channel_id}"
 
         # Wait for socket_id if not yet available
@@ -250,9 +530,11 @@ class MoenApi:
             _LOGGER.error("No socket_id available, cannot subscribe")
             return False
 
-        # Get auth for private channel
+        ws = self._ws
+        socket_id = self._socket_id
+        # Gets a signature tied to the current socket and channel.
         auth = await self.get_pusher_auth(channel_name)
-        if not auth:
+        if not auth or not self.connected or self._ws is not ws or self._socket_id != socket_id:
             _LOGGER.error("Failed to get auth for channel %s", channel_name)
             return False
 
@@ -266,7 +548,7 @@ class MoenApi:
         }
 
         try:
-            await self._ws.send_json(subscribe_msg)
+            await ws.send_json(subscribe_msg)
             self._update_callbacks[channel_name] = callback
             _LOGGER.debug("Sent subscription request for channel: %s", channel_name)
             return True
@@ -275,16 +557,38 @@ class MoenApi:
             _LOGGER.error("Failed to subscribe to channel %s: %s", channel_name, err)
             return False
 
+    async def _wait_for_subscription(self, channel_name: str, timeout: float = 10) -> bool:
+        """Wait until the subscription for a channel is confirmed."""
+        waited = 0.0
+        while waited < timeout:
+            if self._subscribed_channels.get(channel_name):
+                return True
+            await asyncio.sleep(0.25)
+            waited += 0.25
+        return bool(self._subscribed_channels.get(channel_name))
+
     async def send_control_event(self, channel_id: str, action: str, params: Dict[str, Any]):
         """Send a control event to the device."""
-        if not self._running or not self._ws:
-            _LOGGER.error("Pusher not connected, cannot send event")
-            return False
-
         channel_name = f"{PUSHER_CHANNEL_PREFIX}{channel_id}"
 
+        if not self.connected or not self._should_run:
+            _LOGGER.warning("Pusher not connected; command '%s' was not sent", action)
+            self._schedule_reconnect()
+            return False
+
+        ws = self._ws
         if channel_name not in self._subscribed_channels:
-            _LOGGER.error("Not subscribed to channel %s", channel_name)
+            _LOGGER.debug(
+                "Channel %s not subscribed yet, subscribing before send", channel_name
+            )
+            callback = self._channel_callbacks.get(channel_id)
+            if callback is not None:
+                await self._do_subscribe(channel_id, callback)
+            if not await self._wait_for_subscription(channel_name):
+                _LOGGER.error("Not subscribed to channel %s", channel_name)
+                return False
+
+        if not self._should_run or not self.connected or self._ws is not ws:
             return False
 
         # Format matches the real Moen app: client-state-desired with type=control
@@ -303,12 +607,14 @@ class MoenApi:
         try:
             _LOGGER.info("Sending control event '%s' to channel '%s': %s", action, channel_name, params)
             _LOGGER.debug("Full message: %s", message)
-            await self._ws.send_json(message)
+            await ws.send_json(message)
             _LOGGER.info("Successfully sent control event '%s'", action)
             return True
 
         except Exception as err:
             _LOGGER.error("Failed to send control event: %s", err)
+            if self._ws is ws and not ws.closed:
+                await ws.close()
             return False
 
     async def set_shower_mode(
@@ -441,24 +747,28 @@ class MoenApi:
 
     async def disconnect_pusher(self):
         """Disconnect from Pusher WebSocket."""
-        self._running = False
+        self._should_run = False
 
-        if self._ws_task:
-            self._ws_task.cancel()
+        if self._reconnect_task:
+            self._reconnect_task.cancel()
             try:
-                await self._ws_task
-            except asyncio.CancelledError:
+                await self._reconnect_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
+            self._reconnect_task = None
 
-        if self._ws and not self._ws.closed:
-            await self._ws.close()
-
-        self._ws = None
-        self._socket_id = None
-        self._subscribed_channels.clear()
+        async with self._connect_lock:
+            await self._teardown_ws()
+        self._channel_callbacks.clear()
+        self._update_callbacks.clear()
         _LOGGER.info("Disconnected from Pusher")
 
     def stop_pusher(self):
         """Stop Pusher connection (sync wrapper for unload)."""
+        self._should_run = False
+        if self._reconnect_task:
+            self._reconnect_task.cancel()
+        if self._keepalive_task:
+            self._keepalive_task.cancel()
         if self._ws_task:
             self._ws_task.cancel()
