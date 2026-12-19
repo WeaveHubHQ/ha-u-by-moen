@@ -6,13 +6,16 @@ from typing import Any, Optional
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
     ATTR_OUTLETS,
+    MODE_ADJUSTING,
     MODE_OFF,
+    MODE_READY,
     MODE_PAUSED_BY_PRESET,
     ICON_SHOWER,
     ICON_OUTLET,
@@ -155,6 +158,7 @@ class MoenOutletSwitch(CoordinatorEntity, SwitchEntity):
         self._outlet_position = outlet_position
         self._attr_unique_id = f"{serial_number}_outlet_{outlet_position}"
         self._optimistic_state = None  # None means use coordinator data
+        self._start_request = 0
 
     @property
     def device_info(self):
@@ -204,86 +208,83 @@ class MoenOutletSwitch(CoordinatorEntity, SwitchEntity):
             return outlet.get("active", False)
         return False
 
+    def _device_running(self) -> bool:
+        mode = self.coordinator.data.get(self._serial_number, {}).get("mode")
+        return mode in (MODE_ADJUSTING, MODE_READY, "on")
+
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the outlet on."""
-        self._optimistic_state = True  # Optimistically assume it worked
-        self.async_write_ha_state()  # Update UI immediately
+        """Turn the outlet on once the device confirms that it is running."""
+        self._start_request += 1
+        request = self._start_request
+        self._optimistic_state = True
+        self.async_write_ha_state()
 
         device_data = self.coordinator.data[self._serial_number]
-        current_mode = device_data.get("mode", MODE_OFF)
+        try:
+            current_mode = device_data.get("mode", MODE_OFF)
+            if current_mode == MODE_OFF:
+                await self._api.set_shower_mode(self._serial_number, "on")
+                await self._wait_for_running(request)
+            elif current_mode == MODE_PAUSED_BY_PRESET:
+                await self._api.resume_shower(
+                    self._serial_number, device_data.get("active_preset")
+                )
+                await self._wait_for_running(request)
 
-        # If shower is off, turn it on with this outlet
-        if current_mode == MODE_OFF:
-            _LOGGER.debug("Shower is off, turning on with outlet %d", self._outlet_position)
-            await self._api.set_shower_mode(self._serial_number, "on")
-            # The device silently ignores outlets_set until it has reported
-            # itself running (verified on TS3304 fw 3.3.0): wait for the
-            # reported state instead of a blind sleep. Pusher state events
-            # normally confirm within ~1s.
-            await self._wait_for_running()
-        elif current_mode == MODE_PAUSED_BY_PRESET:
-            _LOGGER.debug(
-                "Shower paused by preset, resuming before enabling outlet %d",
-                self._outlet_position,
-            )
-            await self._api.resume_shower(
-                self._serial_number, device_data.get("active_preset")
-            )
-            await asyncio.sleep(0.5)
-
-        # Get current outlet states from coordinator (has real-time data from Pusher)
-        device_data = self.coordinator.data[self._serial_number]
-        outlets = device_data.get(ATTR_OUTLETS, [])
-
-        # Build new outlet states list with this outlet turned on, keeping others as-is
-        new_outlet_states = []
-        for outlet in outlets:
-            pos = outlet.get("position")
-            # Turn on this outlet, keep others in their current state
-            if pos == self._outlet_position:
-                new_outlet_states.append({"position": pos, "active": True})
-            else:
-                new_outlet_states.append({"position": pos, "active": outlet.get("active", False)})
-
-        # Get device channel for sending command
-        device_details = await self._api.get_device_details(self._serial_number)
-        channel_id = device_details.get("channel")
-        if channel_id:
-            await self._api.send_control_event(channel_id, "outlets_set", {"outlets": new_outlet_states})
-        # State will be confirmed via Pusher client-state-reported event
-
-    async def _wait_for_running(self, timeout: float = 10.0) -> None:
-        """Wait until the shower reports a non-off mode before sending outlets_set.
-
-        The device drops outlet commands that arrive while it is still in
-        'off'. State normally arrives via the Pusher client-state-reported
-        event within ~1s of shower_on; one REST refresh is requested as a
-        backup in case Pusher is disconnected.
-        """
-        deadline = asyncio.get_event_loop().time() + timeout
-        requested_refresh = False
-        while asyncio.get_event_loop().time() < deadline:
-            device_data = self.coordinator.data[self._serial_number]
-            mode = device_data.get("mode", MODE_OFF)
-            if mode not in (MODE_OFF, MODE_PAUSED_BY_PRESET):
+            if request != self._start_request:
                 return
-            if not requested_refresh and timeout - (
-                deadline - asyncio.get_event_loop().time()
-            ) > 2.0:
-                requested_refresh = True
-                try:
-                    await self.coordinator.async_request_refresh()
-                except Exception:  # noqa: BLE001
-                    pass
-            await asyncio.sleep(0.25)
-        _LOGGER.warning(
-            "Shower %s did not report running within %.0fs; sending outlets_set anyway",
-            self._serial_number,
-            timeout,
-        )
+
+            device_details = await self._api.get_device_details(self._serial_number)
+            if request != self._start_request:
+                return
+            device_data = self.coordinator.data.get(self._serial_number, {})
+            if device_data.get("mode", MODE_OFF) == MODE_OFF or (
+                current_mode in (MODE_OFF, MODE_PAUSED_BY_PRESET) and not self._device_running()
+            ):
+                raise HomeAssistantError("The shower did not confirm it was running")
+
+            outlets = device_data.get(ATTR_OUTLETS, [])
+            channel_id = device_details.get("channel")
+            if not channel_id or not any(o.get("position") == self._outlet_position for o in outlets):
+                raise HomeAssistantError("The shower outlet is unavailable")
+
+            new_outlet_states = [
+                {
+                    "position": outlet.get("position"),
+                    "active": outlet.get("position") == self._outlet_position
+                    or outlet.get("active", False),
+                }
+                for outlet in outlets
+            ]
+            if not await self._api.send_control_event(
+                channel_id, "outlets_set", {"outlets": new_outlet_states}
+            ):
+                raise HomeAssistantError("The shower outlet command was not sent")
+        except (Exception, asyncio.CancelledError):
+            if request == self._start_request:
+                self._optimistic_state = None
+                self.async_write_ha_state()
+            raise
+
+    async def _wait_for_running(self, request: int, timeout: float = 10.0) -> None:
+        """Wait for a device report, with one REST refresh after two seconds."""
+        loop = asyncio.get_running_loop()
+        refresh_at = loop.time() + 2
+        requested_refresh = False
+        try:
+            async with asyncio.timeout(timeout):
+                while request == self._start_request and not self._device_running():
+                    if not requested_refresh and loop.time() >= refresh_at:
+                        requested_refresh = True
+                        await self.coordinator.async_request_refresh()
+                    else:
+                        await asyncio.sleep(0.25)
+        except TimeoutError as err:
+            raise HomeAssistantError("The shower did not confirm it was running") from err
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the outlet off."""
+        self._start_request += 1
         self._optimistic_state = False  # Optimistically assume it worked
         self.async_write_ha_state()  # Update UI immediately
 
